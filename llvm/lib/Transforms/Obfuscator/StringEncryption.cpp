@@ -5,6 +5,7 @@
 #include "llvm/Transforms/Obfuscator/OpaqueUtils.h"
 #include "llvm/Transforms/Obfuscator/MBAUtils.h"
 #include "llvm/Transforms/Obfuscator/PassCtx.h"
+#include "llvm/Transforms/Obfuscator/TargetCompat.h"
 #include "llvm/Transforms/Obfuscator/Utils.h"
 
 #include "llvm/Transforms/Obfuscator/AESStubBitcode.h"
@@ -48,6 +49,34 @@ STATISTIC(StubLinked, "Times AES stub module was linked");
 
 
 namespace {
+
+    // ============================================================================
+    // Section naming
+    // ============================================================================
+    // Mach-O requires "segment,section" specifiers and doesn't accept the
+    // ELF-style leading-dot single-component name; using one crashes codegen
+    // with "invalid section specifier". Mirrors the per-target branching
+    // TargetInfo::getEncryptedStringSectionName() (TargetCompat.h) already
+    // does for the single generic "encrypted string" section -- this file
+    // needs several distinct sections (key data/table, ciphertext, nonce,
+    // chacha key) so it gets its own small helper instead of overloading that
+    // one name.
+    static std::string strEncSectionName(const Module& M, StringRef Suffix) {
+        llvm::obf::TargetInfo TI = llvm::obf::TargetInfo::fromModule(M);
+        std::string S = Suffix.str();
+        if (TI.IsMachO)
+            return "__DATA,__strenc_" + S;
+        if (TI.IsCOFF)
+            return ".strenc$" + S;
+        return ".strenc." + S;
+    }
+
+    // Section names set above are matched back against this, e.g. to hide
+    // stub-owned globals/skip re-encrypting them. Handles both the ELF/COFF
+    // ".strenc..."-prefixed form and the Mach-O "__DATA,__strenc_..." form.
+    static bool isStrEncSection(StringRef Sec) {
+        return Sec.starts_with(".strenc") || Sec.contains("__strenc_");
+    }
 
     // ============================================================================
     // Compile-time AES-128 engine
@@ -549,7 +578,7 @@ namespace {
         // Mark all strenc-private globals the same way.
         for (GlobalVariable& GV : M.globals()) {
             StringRef Sec = GV.hasSection() ? GV.getSection() : StringRef();
-            if (Sec.starts_with(".strenc"))
+            if (isStrEncSection(Sec))
                 GV.setVisibility(GlobalValue::HiddenVisibility);
         }
     }
@@ -572,7 +601,7 @@ namespace {
             ConstantArray::get(Ty, Bytes),
             ".strenc.kd");
 
-        GV->setSection(".strenc.kd");
+        GV->setSection(strEncSectionName(M, "kd"));
         GV->setAlignment(Align(16));
         GV->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
         return GV;
@@ -636,7 +665,7 @@ namespace {
 
         F->setLinkage(GlobalValue::PrivateLinkage);
         F->addFnAttr(Attribute::NoUnwind);
-        F->setSection(".strenc.kt");
+        F->setSection(strEncSectionName(M, "kt"));
         F->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
 
         Argument* OutArg = F->getArg(0);
@@ -662,8 +691,8 @@ namespace {
         auto* CDA = dyn_cast<ConstantDataArray>(GV.getInitializer());
         if (!CDA || !CDA->isCString()) return false;
 
-        // Skip stub-owned globals (section starts with ".strenc")
-        if (GV.hasSection() && GV.getSection().starts_with(".strenc"))
+        // Skip stub-owned globals (strenc's own key/ciphertext/nonce globals)
+        if (GV.hasSection() && isStrEncSection(GV.getSection()))
             return false;
 
         StringRef S = CDA->getAsCString();
@@ -695,7 +724,7 @@ namespace {
             ConstantArray::get(Ty, Bytes),
             Name);
 
-        GV->setSection(".strenc.ct");
+        GV->setSection(strEncSectionName(M, "ct"));
         GV->setAlignment(Align(1));
         GV->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
         return GV;
@@ -720,7 +749,7 @@ namespace {
             ConstantArray::get(Ty, Bytes),
             Name);
 
-        GV->setSection(".strenc.n");
+        GV->setSection(strEncSectionName(M, "n"));
         GV->setAlignment(Align(8));
         GV->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
         return GV;
@@ -744,7 +773,7 @@ namespace {
             ConstantArray::get(Ty, Bytes),
             Name);
 
-        GV->setSection(".strenc.n");
+        GV->setSection(strEncSectionName(M, "n"));
         GV->setAlignment(Align(8));
         GV->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
         return GV;
@@ -1092,7 +1121,7 @@ namespace {
                     GlobalValue::PrivateLinkage,
                     ConstantArray::get(KeyTy, KeyBytes),
                     ".strenc.ck");
-                Ctx.ChaChaKeyGV->setSection(".strenc.ck");
+                Ctx.ChaChaKeyGV->setSection(strEncSectionName(M, "ck"));
                 Ctx.ChaChaKeyGV->setAlignment(Align(16));
                 Ctx.ChaChaKeyGV->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
             }
