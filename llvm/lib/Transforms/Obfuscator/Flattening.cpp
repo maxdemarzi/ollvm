@@ -1467,7 +1467,14 @@ namespace {
 
 		// Strategy: local reg2mem for CFG safety, then mem2reg after flattening.
 		llvm::SmallVector<llvm::AllocaInst*, 64> DemotedAllocas;
-		llvm::obf::demoteForCFGChange(F, DemotedAllocas);
+		// demoteForCFGChange returns false if its fixed-point loop didn't
+		// converge within its iteration cap -- F is left valid but may still
+		// have values crossing block boundaries, so it's not safe to
+		// restructure its CFG below. Skip flattening for this function
+		// (same graceful-skip path as the !prepareFlattening case) rather
+		// than build a dispatcher on top of an incompletely-demoted function.
+		if (!llvm::obf::demoteForCFGChange(F, DemotedAllocas))
+			return false;
 
 		if (!prepareFlattening(PCtx))
 			return false;

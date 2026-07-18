@@ -1,5 +1,6 @@
 #include "llvm/Transforms/Obfuscator/Utils.h"
 #include "llvm/Transforms/Obfuscator/Rng.h"
+#include "llvm/Transforms/Obfuscator/ObfuscationOptions.h"
 
 #include "llvm/ADT/Twine.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -355,9 +356,18 @@ namespace llvm::obf {
 		return false;
 	}
 
+	// Returns true if F is safe for the caller to proceed with a CFG-changing
+	// transform (flattening) afterward -- i.e. every PHI and every
+	// cross-block-escaping value has been demoted to a stack slot. Returns
+	// false if the fixed-point loop below didn't converge within
+	// MaxIterations: F itself is still left in valid (if only partially
+	// demoted) IR -- every DemoteRegToStack/DemotePHIToStack call below is
+	// unconditionally correct on its own -- but the caller must NOT proceed
+	// to restructure F's CFG, since some value may still cross a block
+	// boundary the flattening dispatcher would break.
 	bool demoteForCFGChange(llvm::Function& F, llvm::SmallVectorImpl<llvm::AllocaInst*>& OutNewAllocas) {
 		if (F.isDeclaration())
-			return false;
+			return true;
 
 		llvm::BasicBlock& Entry = F.getEntryBlock();
 		llvm::Instruction* AllocaIP = llvm::obf::getAllocaIP(F);
@@ -373,6 +383,21 @@ namespace llvm::obf {
 		std::vector<llvm::PHINode*> TmpPhi;
 		std::vector<llvm::Instruction*> TmpReg;
 		bool Changed = false;
+
+		// Each iteration re-scans the whole function and demotes whatever
+		// still escapes its block; this is meant to reach a fixed point in a
+		// small, bounded number of passes (typically 1-2: demoting a value
+		// used by a PHI that's ALSO being demoted this same iteration can
+		// surface one more round of newly-inserted reload instructions, but
+		// no more than that for well-formed input). Some pathological CFG
+		// shapes have been observed to never converge (a real hang, not just
+		// slow -- confirmed via a live debugger attach on a hung `opt`
+		// process, backtrace stuck in this loop). Cap it rather than spin
+		// forever; the caller checks the return value and skips flattening
+		// for this function instead of restructuring a CFG that still has
+		// un-demoted escaping values.
+		constexpr unsigned MaxDemoteIterations = 64;
+		unsigned DemoteIteration = 0;
 
 		do {
 			TmpPhi.clear();
@@ -422,6 +447,14 @@ namespace llvm::obf {
 				Changed = true;
 			}
 
+			if ((!TmpReg.empty() || !TmpPhi.empty()) && ++DemoteIteration >= MaxDemoteIterations) {
+				if (llvm::ObfVerbose)
+					llvm::errs() << "demoteForCFGChange: did not converge after "
+						<< MaxDemoteIterations << " iterations on " << F.getName()
+						<< " -- skipping CFG-changing transform for this function\n";
+				return false;
+			}
+
 		} while (!TmpReg.empty() || !TmpPhi.empty());
 
 		// Collect newly created allocas
@@ -454,7 +487,8 @@ namespace llvm::obf {
 			B.CreateStore(llvm::Constant::getNullValue(Ty), AI);
 		}
 
-		return Changed;
+		(void)Changed; // tracked for potential future diagnostics; not part of the return contract
+		return true;
 	}
 
 	// Strict subset of mem2reg-promotable allocas (chosen to avoid any chance of asserting).
