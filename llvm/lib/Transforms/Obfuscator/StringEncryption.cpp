@@ -856,12 +856,42 @@ namespace {
         Type* I32Ty = Type::getInt32Ty(C);
         Type* I64Ty = Type::getInt64Ty(C);
 
-        // encrypt each candidate 
+        // Decrypt-once-at-load, not decrypt-on-every-call: the AES path
+        // previously re-decrypted into a fresh stack alloca at the entry of
+        // *every* function using a given string, on *every call* of that
+        // function -- fine for a function called once, but for a function
+        // called many times in a hot loop (e.g. a per-rule/per-predicate
+        // compiler helper invoked repeatedly during a single bind()), this
+        // means paying a full AES-CTR decrypt on every single call for a
+        // value that never changes. Measured directly: a real bind() call
+        // through ~110 strenc'd cold-path files went from ~65ms to ~365ms.
+        // Each candidate now gets one persistent (BSS, zero-initialized)
+        // buffer, decrypted exactly once by a module constructor
+        // (llvm.global_ctors, run automatically by the dynamic loader
+        // before any exported symbol can be called) -- every use, in every
+        // function, is redirected to that one shared buffer. This does not
+        // weaken the tool's actual threat model (defeating `strings`/static
+        // disassembly of the shipped binary: the on-disk file still only
+        // ever contains ciphertext either way) -- it only changes *when*
+        // the one-time in-memory decrypt happens, not whether the disk
+        // artifact leaks plaintext.
+        struct CtorEntry {
+            GlobalVariable* CtGV;
+            GlobalVariable* NonceGV;
+            GlobalVariable* CacheBuf;
+            ArrayType* CtTy;
+            ArrayType* NonceTy;
+            uint64_t CtBytes;
+        };
+        std::vector<CtorEntry> CtorWork;
+
+        // encrypt each candidate
         for (auto& Cand : Cands) {
             GlobalVariable* GV = Cand.GV;
             const std::string& Plain = Cand.Plaintext;
 
-            // Materialise ConstantExpr users so we can find using functions
+            // Materialise ConstantExpr users so replaceAllUsesWith below
+            // sees every use uniformly.
             materializeConstExprUsers(GV);
 
             // Derive per-string nonce (FNV-64 of index + content)
@@ -882,58 +912,55 @@ namespace {
             ArrayType* NonceTy = cast<ArrayType>(NonceGV->getValueType());
             const uint64_t CtBytes = CtTy->getNumElements();  // plaintext len + 1
 
-            // Find all functions that use this string global
-            std::set<Function*> Users;
-            for (User* U : GV->users())
-                if (auto* I = dyn_cast<Instruction>(U))
-                    Users.insert(I->getFunction());
+            // One persistent, mutable, zero-initialized buffer for this
+            // string -- decrypted once (see the constructor built below),
+            // then used directly everywhere (no per-function stack copy).
+            GlobalVariable* CacheBuf = new GlobalVariable(
+                M, CtTy, /*isConstant=*/false,
+                GlobalValue::PrivateLinkage,
+                ConstantAggregateZero::get(CtTy),
+                ".strenc.cache." + std::to_string(Cand.Index));
+            CacheBuf->setAlignment(Align(16));
+            CacheBuf->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
 
-            // inject decryption at each using function's entry ──────
-            for (Function* F : Users) {
-                if (!F || F->isDeclaration()) continue;
-                // Skip the stub functions themselves (avoids self-re-encryption)
-                if (F->getName().starts_with("__strenc_")) continue;
+            // Redirect every use, in every function, straight to the cache
+            // buffer -- replaces the old per-function "find Users, patch
+            // each one" loop entirely, since there's now exactly one target
+            // for all of them.
+            GV->replaceAllUsesWith(CacheBuf);
 
-                Instruction* IP = &*F->getEntryBlock().getFirstInsertionPt();
-                IRBuilder<> B(IP);
-
-                // alloca [N x i8]  (stack buffer for in-place decryption)
-                AllocaInst* Buf = B.CreateAlloca(CtTy, nullptr, "strenc.buf");
-                Buf->setAlignment(Align(16));
-
-                // memcpy(Buf, CtGV, CtBytes)
-                Value* Dst = gepI8(B, CtTy, Buf);
-                Value* Src = gepI8(B, CtTy, CtGV);
-                B.CreateMemCpy(Dst, Align(1), Src, Align(1),
-                    ConstantInt::get(I64Ty, CtBytes));
-
-                // ptr to nonce
-                Value* NcPtr = gepI8(B, NonceTy, NonceGV);
-
-                // call __strenc_decrypt(buf_ptr, plaintext_len, nonce_ptr)
-                // Note: len = CtBytes - 1 (exclude null terminator)
-                B.CreateCall(DecryptFn, {
-                    Dst,
-                    ConstantInt::get(I32Ty, (uint32_t)(CtBytes - 1)),
-                    NcPtr
-                    });
-
-                // Replace all uses of the original GV in this function with Buf.
-                // Buf and GV both have type 'ptr' in opaque-pointer mode.
-                for (User* U : make_early_inc_range(GV->users())) {
-                    auto* I = dyn_cast<Instruction>(U);
-                    if (!I || I->getFunction() != F) continue;
-                    I->replaceUsesOfWith(GV, Buf);
-                }
-
-                ++DecryptCallsInserted;
-                Changed = true;
-            }
-
+            CtorWork.push_back({CtGV, NonceGV, CacheBuf, CtTy, NonceTy, CtBytes});
+            ++DecryptCallsInserted;
             ++EncryptedStrings;
+            Changed = true;
 
             if (GV->use_empty())
                 GV->eraseFromParent();
+        }
+
+        // Emit one module constructor that decrypts every cached buffer
+        // exactly once, at load time, before any other code in this module
+        // can run.
+        if (!CtorWork.empty()) {
+            FunctionType* CtorFT = FunctionType::get(Type::getVoidTy(C), false);
+            Function* CtorFn = Function::Create(
+                CtorFT, GlobalValue::InternalLinkage, ".strenc.init", M);
+            BasicBlock* BB = BasicBlock::Create(C, "entry", CtorFn);
+            IRBuilder<> B(BB);
+            for (auto& W : CtorWork) {
+                Value* Dst = gepI8(B, W.CtTy, W.CacheBuf);
+                Value* Src = gepI8(B, W.CtTy, W.CtGV);
+                B.CreateMemCpy(Dst, Align(1), Src, Align(1),
+                    ConstantInt::get(I64Ty, W.CtBytes));
+                Value* NcPtr = gepI8(B, W.NonceTy, W.NonceGV);
+                B.CreateCall(DecryptFn, {
+                    Dst,
+                    ConstantInt::get(I32Ty, (uint32_t)(W.CtBytes - 1)),
+                    NcPtr
+                    });
+            }
+            B.CreateRetVoid();
+            appendToGlobalCtors(M, CtorFn, 65535);
         }
 
         return Changed;
