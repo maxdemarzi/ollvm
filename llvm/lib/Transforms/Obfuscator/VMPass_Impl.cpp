@@ -1859,12 +1859,18 @@ void VMImpl::buildEncryptCtorAES() {
 	Function* CTRDecryptFn = M.getFunction("__obf_aes_ctr_decrypt");
 	if (!CTRDecryptFn) {
 		// If strenc already linked the stub, both functions are present.
-		// If not, link from the shared embedded bitcode.
+		// If not, link from the shared embedded bitcode -- selectStubVariant()
+		// picks the variant actually compiled for M's own architecture (see
+		// AESStubBitcode.h and StringEncryption.cpp's linkStub(), the sibling
+		// call site this mirrors); linking a wrong-architecture variant
+		// crashes real codegen later even after the setDataLayout()/
+		// setTargetTriple() relabeling below.
 		if (!M.getFunction("__aes_decrypt")) {
-			if (llvm::obf::StubBitcodeSize > 0) {
+			const auto& Variant = llvm::obf::selectStubVariant(M.getTargetTriple());
+			if (Variant.Size > 0) {
 				MemoryBufferRef MBR(
-					StringRef(reinterpret_cast<const char*>(llvm::obf::StubBitcode),
-						llvm::obf::StubBitcodeSize),
+					StringRef(reinterpret_cast<const char*>(Variant.Data),
+						Variant.Size),
 					"aes_stub.bc");
 				auto StubOrErr = parseBitcodeFile(MBR, Ctx);
 				if (StubOrErr) {

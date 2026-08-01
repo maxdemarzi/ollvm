@@ -11,7 +11,26 @@ if(NOT DEFINED AES_STUB_TARGET)
 endif()
 
 
-if(TARGET clang)
+if(DEFINED AES_STUB_CLANG_OVERRIDE)
+  # Explicit path wins over everything below. Exists because if(TARGET clang)
+  # is a configure-time check, and LLVM's own top-level CMakeLists.txt calls
+  # add_subdirectory(lib) -- which is what reaches this file -- before
+  # add_subdirectory(tools) -- which is what actually adds clang as a project
+  # under LLVM_ENABLE_PROJECTS -- confirmed directly by reading llvm/
+  # CMakeLists.txt itself (add_subdirectory(lib) at line 1324, add_subdirectory
+  # (tools) at line 1360), so `clang` is never a defined target here no
+  # matter what LLVM_ENABLE_PROJECTS contains or when it was set. Without an
+  # override the fallback below silently picks up whatever `clang` happens to
+  # be on PATH -- manylinux's yum-installed system clang (a different LLVM
+  # major version than this toolchain) on Linux, Apple's own clang lineage on
+  # macOS -- neither of which is guaranteed to produce bitcode this build's
+  # own opt/clang can parse and link correctly. An externally-supplied,
+  # version-matched clang (built from this exact same source, see
+  # build-toolchain.yml's two-step `--target clang` then `--target install`
+  # build order) sidesteps that entirely.
+  set(_AES_CLANG_EXE "${AES_STUB_CLANG_OVERRIDE}")
+  set(_AES_CLANG_DEP "")
+elseif(TARGET clang)
   set(_AES_CLANG_EXE "$<TARGET_FILE:clang>")
   set(_AES_CLANG_DEP clang)
 else()

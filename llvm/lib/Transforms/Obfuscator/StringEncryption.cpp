@@ -502,7 +502,8 @@ namespace {
     // ── StrEncImpl::linkStub ─────────────────────────────────────────────────────
 
     Function* StrEncImpl::linkStub(Module& M) {
-        if (llvm::obf::StubBitcodeSize == 0) {
+        const auto& Variant = llvm::obf::selectStubVariant(M.getTargetTriple());
+        if (Variant.Size == 0) {
             errs() << "strenc: embedded stub bitcode is empty — "
                 "did the CMake build rule run?\n";
             return nullptr;
@@ -513,9 +514,14 @@ namespace {
         if (Function* Existing = M.getFunction("__aes_decrypt"))
             return Existing;
 
-        // Parse the embedded bitcode into a fresh Module.
+        // Parse the embedded bitcode into a fresh Module. selectStubVariant()
+        // picks the variant actually compiled for M's own architecture (see
+        // AESStubBitcode.h) -- this must happen before parsing, not be
+        // papered over afterwards, since a stub compiled for the wrong
+        // architecture crashes real codegen later even after the
+        // setDataLayout()/setTargetTriple() relabeling below.
         MemoryBufferRef MBR(
-            StringRef(reinterpret_cast<const char*>(llvm::obf::StubBitcode), llvm::obf::StubBitcodeSize),
+            StringRef(reinterpret_cast<const char*>(Variant.Data), Variant.Size),
             "aes_stub.bc");
 
         LLVMContext& Ctx = M.getContext();
@@ -530,8 +536,12 @@ namespace {
 
         std::unique_ptr<Module> StubM = std::move(*StubOrErr);
 
-        // Set the data layout and target triple to match the target module so the
-        // linker doesn't complain about mismatches.
+        // Reconcile any cosmetic triple/datalayout differences (e.g. OS
+        // version suffix) now that the selected variant's own architecture
+        // already genuinely matches M's -- this is a real reconciliation
+        // between two compatible descriptions of the same architecture, not
+        // a mask over an actual mismatch (selectStubVariant() above is what
+        // prevents that).
         StubM->setDataLayout(M.getDataLayout());
         StubM->setTargetTriple(M.getTargetTriple());
 
