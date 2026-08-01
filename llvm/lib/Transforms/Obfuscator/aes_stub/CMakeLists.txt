@@ -103,8 +103,21 @@ foreach(_idx RANGE ${_AES_STUB_LAST_IDX})
 
   list(APPEND _AES_STUB_INC_OUTPUTS "${_inc}")
 
+  # inline, not static: AesStubVariants below is itself an inline (C++17,
+  # externally-linked, linker-deduplicated) variable, included from both
+  # StringEncryption.cpp and VMPass_Impl.cpp -- its initializer must be
+  # identical in every translation unit for the linker to actually treat
+  # it as the single, shared entity "inline" promises. A static array here
+  # gives every TU its own private copy at its own address, so two TUs'
+  # copies of AesStubVariants end up initialized with two different
+  # pointer values for the "same" inline variable -- a real ODR violation.
+  # Confirmed directly: this produced a real linker failure
+  # (`AesStubBitcode0' referenced ... defined in discarded section ...),
+  # not just a theoretical concern -- --gc-sections discarded one TU's
+  # static array as unreferenced once linking picked the other TU's copy
+  # of AesStubVariants as the canonical, deduplicated one.
   file(APPEND "${_AES_VARIANTS_INC}"
-    "static const unsigned char AesStubBitcode${_idx}[] = {\n#include \"aes_stub_bc_${_idx}.inc\"\n};\n")
+    "inline const unsigned char AesStubBitcode${_idx}[] = {\n#include \"aes_stub_bc_${_idx}.inc\"\n};\n")
   list(APPEND _AES_VARIANT_ENTRIES
     "  {\"${_target}\", AesStubBitcode${_idx}, sizeof(AesStubBitcode${_idx})}")
 endforeach()
